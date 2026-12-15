@@ -112,11 +112,14 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
         Model::load(&args.model, args.engram.as_deref(), args.overlay.as_deref())?
     }));
     // DSpark: the placement leaves room for its stack on an aux GPU with memory to spare, else on the main GPU (a
-    // failure only turns it off)
+    // failure only turns it off unless explicitly required)
     // (with session caching too: a state switch only invalidates the draft rings; drafts never affect what is decoded)
     let dspark_dir = args.dspark.as_deref();
+    let required = std::env::var("DSX_DSPARK_REQUIRED").is_ok_and(|v| v == "1");
+    anyhow::ensure!(!required || dspark_dir.is_some(), "DSX_DSPARK_REQUIRED=1 needs --dspark");
     let dspark_need = match dspark_dir.map(crate::gpumodel::DsparkGpu::estimate_bytes) {
         Some(Ok(b)) => Some(b),
+        Some(Err(e)) if required => return Err(e.context("required DSpark weights unusable")),
         Some(Err(e)) => {
             tracing::warn!(error = %e, "DSpark weights unusable: speculative decoding off");
             None
@@ -128,7 +131,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let learned = dspark_dir.and_then(|d| std::fs::read(spec_state_path(d)).ok()).and_then(|b| serde_json::from_slice::<crate::spec::Learned>(&b).ok());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let dspark_need = match (&learned, dspark_need) {
-        (Some(l), Some(_)) if l.skip_until > now => {
+        (Some(l), Some(_)) if !required && l.skip_until > now => {
             tracing::info!(event = "dspark", days_left = (l.skip_until - now) as f64 / 86400.0, "speculative decoding skipped: it did not pay on this machine; its memory goes to experts until it measures again");
             None
         }
@@ -156,6 +159,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 }
                 Some((dg, ctl))
             }
+            Err(e) if required => return Err(e.context("required DSpark failed to load")),
             Err(e) => {
                 tracing::warn!(error = %e, "DSpark failed to load: speculative decoding off");
                 None

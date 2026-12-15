@@ -29,7 +29,8 @@ For [DSpark](dspark.md), put the official **1214** config, index and shards 44â€
 Keep the EXL3 index at the root. The official index covers the draft weights.
 DSX chooses when to draft based on repeated text and measured speed. With a drafter loaded,
 the final streamed chat timings include `draft_n` and `draft_n_accepted` for that request.
-Both can be zero on new text.
+Both can be zero on new text. Set `DSX_DSPARK_REQUIRED=1` to require a working drafter at startup
+and override the controller's week-long unload period. Draft length remains adaptive.
 An optional `--rank` file uses the usual DSX list of layer, expert and count triples.
 
 ## Validation
