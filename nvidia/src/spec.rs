@@ -36,6 +36,8 @@ pub struct SpecControl {
     /// hit rate of draft position i given the positions before it hit
     pub hit: Vec<f64>,
     pub max: usize,
+    /// Server override for full-block verification even on new text.
+    pub(crate) always: bool,
     since_probe: usize,
     pub probe_gap: usize,
     probing: bool,
@@ -131,6 +133,7 @@ impl SpecControl {
             verify_ms: (0..=max + 1).map(|t| 25.0 * (1.0 + 0.5 * (t.max(1) - 1) as f64)).collect(),
             hit: vec![0.8; max],
             max,
+            always: false,
             since_probe: 0,
             probe_gap: PROBE_MIN,
             probing: false,
@@ -163,6 +166,9 @@ impl SpecControl {
     /// A request starts: its prompt's trigrams are what the answer may copy
     pub fn begin(&mut self, prompt: &[u32]) {
         self.draft_counts = (0, 0);
+        if self.always {
+            return;
+        }
         self.seen3.clear();
         for w in prompt.windows(3) {
             self.seen3.insert(Self::tri(w[0], w[1], w[2]));
@@ -182,6 +188,9 @@ impl SpecControl {
 
     /// A generated token (sampled or an accepted draft)
     pub fn note_token(&mut self, t: u32) {
+        if self.always {
+            return;
+        }
         self.push_last(t);
         if self.filled < 3 {
             return;
@@ -234,7 +243,7 @@ impl SpecControl {
 
     /// drafting allowed in the current window
     pub fn drafting(&self) -> bool {
-        self.on
+        self.always || self.on
     }
 
     pub fn learned(&self) -> Learned {
@@ -301,7 +310,10 @@ impl SpecControl {
 
     /// draft length for the next token (0 = plain), at most `room`
     pub fn choose(&mut self, room: usize) -> usize {
-        // drafts only while the answer copies (no probes either: on new text they cost more than they find)
+        if self.always {
+            return self.max.min(room);
+        }
+        // Adaptive mode drafts only while the answer copies.
         self.turn_copying = self.copying();
         if !self.turn_copying {
             self.probing = false;
@@ -366,6 +378,9 @@ impl SpecControl {
     /// tokens per verify ms (the draft itself is already spent; 0 = a plain step). Cuts drafts that would mostly be
     /// rejected, so a pass verifies fewer wasted tokens.
     pub fn cut(&self, conf: &[f32], l: usize) -> usize {
+        if self.always {
+            return l;
+        }
         // DSX_DSPARK_CUT=0: verify every chosen draft (for A/B comparisons)
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var("DSX_DSPARK_CUT").is_ok_and(|v| v == "0")) {
@@ -408,6 +423,11 @@ impl SpecControl {
 
     /// a pass drafted `l` (taking `draft_ms`), verified them in `verify_ms`, accepted `j`
     pub fn note_pass(&mut self, l: usize, j: usize, draft_ms: f64, verify_ms: f64) {
+        self.draft_counts.0 += l;
+        self.draft_counts.1 += j;
+        if self.always {
+            return;
+        }
         Self::ema(&mut self.draft_ms, draft_ms, 0.2);
         if self.measured[l + 1] {
             Self::ema(&mut self.verify_ms[l + 1], verify_ms, 0.2);
@@ -416,8 +436,6 @@ impl SpecControl {
             self.measured[l + 1] = true;
         }
         self.passes += 1;
-        self.draft_counts.0 += l;
-        self.draft_counts.1 += j;
         for i in 0..l.min(j + 1) {
             Self::ema(&mut self.hit[i], if i < j { 1.0 } else { 0.0 }, 0.15);
         }
@@ -455,6 +473,27 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn always_drafts_full_blocks_on_new_text_within_budget() {
+        let mut c = super::SpecControl::new(5);
+        c.always = true;
+        c.on = false;
+        c.begin(&[1, 2, 3]);
+        for t in 4..40 {
+            c.note_token(t);
+            assert!(c.drafting());
+            assert_eq!(c.choose(7), 5);
+            assert_eq!(c.cut(&[-100.0; 5], 5), 5);
+            c.note_pass(5, 0, 1000.0, 1000.0);
+        }
+        assert_eq!(c.draft_counts, (180, 0));
+        assert_eq!(c.choose(2), 2);
+        assert_eq!(c.choose(0), 0);
+        c.begin(&[7, 8]);
+        assert_eq!(c.draft_counts, (0, 0));
+        assert_eq!(c.choose(5), 5);
+    }
+
     #[test]
     fn draft_counts_are_per_request() {
         let mut c = super::SpecControl::new(5);

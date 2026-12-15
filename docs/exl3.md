@@ -27,10 +27,12 @@ The example targets two RTX 3090s. Adjust the architecture, context and pinned R
 For [DSpark](dspark.md), put the official **1214** config, index and shards 44–46 in a separate
 `$model/dspark` directory and add `--dspark "$model/dspark"` to the server command.
 Keep the EXL3 index at the root. The official index covers the draft weights.
-DSX chooses when to draft based on repeated text and measured speed. With a drafter loaded,
-the final streamed chat timings include `draft_n` and `draft_n_accepted` for that request.
-Both can be zero on new text. Set `DSX_DSPARK_REQUIRED=1` to require a working drafter at startup
-and override the controller's week-long unload period. Draft length remains adaptive.
+Set `DSX_DSPARK_ALWAYS=1` to require DSpark and propose the full five-token block on every eligible
+text step, including new text. Context and output budgets still apply. The main model verifies each
+proposal and resamples on rejection. This mode leaves persisted adaptive statistics untouched.
+By default DSX drafts adaptively on repeated text. `DSX_DSPARK_REQUIRED=1` alone requires the drafter
+at startup and retains adaptive scheduling. The final streamed chat timings report the request's
+verified and accepted proposal counts as `draft_n` and `draft_n_accepted`.
 An optional `--rank` file uses the usual DSX list of layer, expert and count triples.
 
 ## Validation

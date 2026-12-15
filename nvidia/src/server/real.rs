@@ -115,8 +115,9 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     // failure only turns it off unless explicitly required)
     // (with session caching too: a state switch only invalidates the draft rings; drafts never affect what is decoded)
     let dspark_dir = args.dspark.as_deref();
-    let required = std::env::var("DSX_DSPARK_REQUIRED").is_ok_and(|v| v == "1");
-    anyhow::ensure!(!required || dspark_dir.is_some(), "DSX_DSPARK_REQUIRED=1 needs --dspark");
+    let always = std::env::var("DSX_DSPARK_ALWAYS").is_ok_and(|v| v == "1");
+    let required = always || std::env::var("DSX_DSPARK_REQUIRED").is_ok_and(|v| v == "1");
+    anyhow::ensure!(!required || dspark_dir.is_some(), "DSX_DSPARK_ALWAYS=1 or DSX_DSPARK_REQUIRED=1 needs --dspark");
     let dspark_need = match dspark_dir.map(crate::gpumodel::DsparkGpu::estimate_bytes) {
         Some(Ok(b)) => Some(b),
         Some(Err(e)) if required => return Err(e.context("required DSpark weights unusable")),
@@ -128,7 +129,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     };
     // learned on this machine: DSpark that has not paid for UNPAID_SKIP_TOKENS stays unloaded for SKIP_SECS (its memory
     // goes to experts), then measures again
-    let learned = dspark_dir.and_then(|d| std::fs::read(spec_state_path(d)).ok()).and_then(|b| serde_json::from_slice::<crate::spec::Learned>(&b).ok());
+    let learned = dspark_dir.filter(|_| !always).and_then(|d| std::fs::read(spec_state_path(d)).ok()).and_then(|b| serde_json::from_slice::<crate::spec::Learned>(&b).ok());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let dspark_need = match (&learned, dspark_need) {
         (Some(l), Some(_)) if !required && l.skip_until > now => {
@@ -145,8 +146,9 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
         (Some(_), Some(dir)) => match crate::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu)) {
             Ok(dg) => {
                 gm.capture_hidden(&dg.targets.clone())?;
-                tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
+                tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, always, "speculative decoding on");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
+                ctl.always = always;
                 if let Some(l) = &learned {
                     ctl.resume(l);
                     // back from a skip: measure afresh
@@ -1119,7 +1121,7 @@ fn decode_tokens(
             if gm.pos + 1 >= gm.max_ctx() {
                 break;
             }
-            // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
+            // Bound both full-block and adaptive drafts by the output and context budgets.
             let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
             let want = match spec.as_deref_mut() {
                 Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
@@ -1215,11 +1217,13 @@ fn decode_tokens(
             gm.keep(1 + kept)?;
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 dg.observe_span(&*gm, p0, 0, kept + 1)?;
-                for v in &lv[..=kept] {
-                    ctl.note_conf(crate::spec::top_prob(v));
+                if !ctl.always {
+                    for v in &lv[..=kept] {
+                        ctl.note_conf(crate::spec::top_prob(v));
+                    }
+                    ctl.note_cut(&conf, l, j);
                 }
                 ctl.note_pass(l, j, dms, tv.elapsed().as_secs_f64() * 1e3);
-                ctl.note_cut(&conf, l, j);
             }
             gm.after_pass(1 + kept)?;
             if let Some((dg, _)) = spec.as_deref_mut() {
@@ -1237,7 +1241,9 @@ fn decode_tokens(
             }
         }
     if let Some((dg, ctl)) = spec.as_deref() {
-        save_spec_state(dg, ctl);
+        if !ctl.always {
+            save_spec_state(dg, ctl);
+        }
     }
     Ok((fin, raw, steps))
 }

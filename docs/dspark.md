@@ -29,6 +29,10 @@ the GPU.
 
 ## When it drafts
 
+In the NVIDIA server, `DSX_DSPARK_ALWAYS=1` selects the full available draft on every eligible text step.
+It requires a working drafter, respects remaining output and context space, and preserves target verification.
+It ignores the saved speed estimates and leaves them unchanged. The following describes the default adaptive mode.
+
 A verify pass is not free on a machine whose decode is bound by expert traffic, so drafting pays only where most of a
 block is accepted. In measurements that was where the answer **repeats its prompt or itself** (tests for given code,
 refactors, edits); on new prose or new code it cost a few percent. The controller (`nvidia/src/spec.rs`) therefore:
@@ -80,6 +84,7 @@ loads the kernels as built. The kernel image without FMA is a separate opt-in (`
 
 | | |
 |---|---|
+| `DSX_DSPARK_ALWAYS=1` | Require DSpark and verify the full available block on every eligible text step. Bypass copy detection, speed and confidence cuts, and persisted controller state. |
 | `DSX_DSPARK_GPU=N` | GPU for the draft stack |
 | `DSX_DSPARK_SLOTS=N` | resident draft experts (1–128) |
 | `DSX_DSPARK_CUT=0` | verify every chosen draft, without the confidence cut |
