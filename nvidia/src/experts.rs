@@ -9,6 +9,18 @@ use crate::model::Model;
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 
+/// EXL3 walks the trellis in strided tiles. Queue contiguous reads for all three
+/// matrices before the CPU workers or the GPU staging copy fault their pages.
+pub(crate) fn file_weights(x: &crate::model::Expert) -> [&[u8]; 3] {
+    let parts = [x.gate.bytes(), x.up.bytes(), x.down.bytes()];
+    if x.gate.ty.is_exl3() {
+        for part in parts {
+            crate::tier::will_need(part);
+        }
+    }
+    parts
+}
+
 struct Slot {
     gate: u64,
     up: u64,
@@ -945,18 +957,18 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// Reads byte ranges of a mapped GGUF with O_DIRECT, bypassing the page cache: the range (a slice of one of the
+/// Reads byte ranges of a mapped checkpoint with O_DIRECT, bypassing the page cache: the range (a slice of one of the
 /// file's mmaps) is widened to 4 KiB boundaries, read into a bounce buffer and copied out.
 struct DirectReader {
     files: Vec<(usize, usize, std::fs::File)>, // (map start, map len, file opened with O_DIRECT)
 }
 
 impl DirectReader {
-    fn open(g: &crate::gguf::Gguf) -> Result<DirectReader> {
+    fn open<'a>(maps: impl Iterator<Item = (&'a std::path::PathBuf, &'a memmap2::Mmap)>) -> Result<DirectReader> {
         use std::os::unix::fs::OpenOptionsExt;
         const O_DIRECT: i32 = 0o40000; // x86_64 Linux
         let mut files = vec![];
-        for (p, map) in g.paths.iter().zip(&g.maps) {
+        for (p, map) in maps {
             let f = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p)?;
             files.push((map.as_ptr() as usize, map.len(), f));
         }
@@ -1019,12 +1031,12 @@ impl Arena {
             let (a, b, c) = (x.gate.bytes().len(), x.up.bytes().len(), x.down.bytes().len());
             slots.insert((l, e), [(off, a), (off + a, b), (off + a + b, c)]);
         }
-        // O_DIRECT reads from the GGUF files: 5.9 GB/s on .102's NVMe for expert-sized pieces vs 3.9-4.6 through the
+        // O_DIRECT reads from the checkpoint files: 5.9 GB/s on .102's NVMe for expert-sized pieces vs 3.9-4.6 through the
         // mmap, and no page cache to reclaim while the arena fills most of the server's memory cgroup (the mmap copy
         // ran at ~1 GB/s there: 107 GB in 76-121 s). Falls back to the mmap copy (e.g. a file system without O_DIRECT).
         let direct = match &m.src {
-            crate::model::Source::Gguf(g) => DirectReader::open(g).ok(),
-            _ => None,
+            crate::model::Source::Gguf(g) => DirectReader::open(g.paths.iter().zip(&g.maps)).ok(),
+            crate::model::Source::Hf(st) => DirectReader::open(st.mappings()).ok(),
         };
         use rayon::prelude::*;
         let max_mat = take.iter().map(|&(l, e, _)| size(l, e)).max().unwrap_or(0);

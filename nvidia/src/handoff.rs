@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+fn file_expert(x: &crate::model::Expert) -> ExpertW<'_> {
+    let [gate, up, down] = crate::experts::file_weights(x);
+    ExpertW { gu: x.gate.ty, gate, up, dn: x.down.ty, down }
+}
+
 pub const ROUTE: usize = 0;
 pub const CPU: usize = 64;
 /// aux GPU 0's flag; further aux GPUs use the free lines between WTS and X (`aux_flag`)
@@ -238,7 +243,7 @@ impl CpuWorker {
                                         let x = &m.layers[l].experts[e];
                                         match arena.and_then(|a| a.get(l, e)).or_else(|| tier.and_then(|t| t.ssd_get(l, e))) {
                                             Some([g, u, dn]) => ExpertW { gu: x.gate.ty, gate: g, up: u, dn: x.down.ty, down: dn },
-                                            None => ExpertW { gu: x.gate.ty, gate: x.gate.bytes(), up: x.up.bytes(), dn: x.down.ty, down: x.down.bytes() },
+                                            None => file_expert(x),
                                         }
                                     })
                                     .collect()
@@ -366,7 +371,7 @@ impl CpuWorker {
                                             if let Some(t) = tier {
                                                 t.note_hit(crate::tier::Hit::File, nt as u64);
                                             }
-                                            ExpertW { gu: x.gate.ty, gate: x.gate.bytes(), up: x.up.bytes(), dn: x.down.ty, down: x.down.bytes() }
+                                            file_expert(x)
                                         }
                                     },
                                 }

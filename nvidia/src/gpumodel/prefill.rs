@@ -418,10 +418,7 @@ impl GpuModel<'_> {
     #[allow(clippy::too_many_arguments)]
     fn stage_expert(&self, g: &Gpu, li: usize, e: usize, base: u64, free: crate::gpu::Event, ready: crate::gpu::Event) -> Result<(u64, u64, u64, i32, i32)> {
         let ex = &self.m.layers[li].experts[e];
-        let (gb, ub, db) = match self.arena.and_then(|a| a.get(li, e)) {
-            Some([g, u, dn]) => (g, u, dn),
-            None => (ex.gate.bytes(), ex.up.bytes(), ex.down.bytes()),
-        };
+        let [gb, ub, db] = self.arena.and_then(|a| a.get(li, e)).unwrap_or_else(|| crate::experts::file_weights(ex));
         g.wait(free, true)?;
         g.htod_side(base, gb)?;
         g.htod_side(base + gb.len() as u64, ub)?;

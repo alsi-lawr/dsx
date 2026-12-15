@@ -88,6 +88,11 @@ impl SafeTensors {
         Ok(())
     }
 
+    /// Original files and their address ranges for readers that bypass the page cache.
+    pub fn mappings(&self) -> impl Iterator<Item = (&PathBuf, &Mmap)> {
+        self.files.iter().zip(&self.maps).filter_map(|(path, map)| Some((path, map.as_ref()?)))
+    }
+
     /// madvise(MADV_RANDOM) on every mapping: no readahead (the Engram tables are read 264 bytes at a time)
     pub fn advise_random(&self) {
         for m in self.maps.iter().flatten() {
