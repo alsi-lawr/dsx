@@ -90,7 +90,7 @@ fn native_prefill_and_decode() -> Result<()> {
         let rel = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() / want.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("{ty:?} CPU/GPU decode relative L2 error {rel}");
         assert!(rel < 0.01);
-        let mat = exl3::Matrix::from_expert(&gate, ty, k, n);
+        let mat = exl3::Matrix::from_packed(&gate, ty, k, n);
         let raw = g.upload(mat.trellis)?;
         let inner = g.alloc(2 * k * n)?;
         let (resident, ..) = store.slot_ptrs(0, 0).unwrap();

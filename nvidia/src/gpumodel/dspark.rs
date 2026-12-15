@@ -221,6 +221,9 @@ impl<'a> Dev<'a> {
     /// GpuModel::gemv_rows_ld for the types the stack and the head use
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_ld(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+        if w.ty == GType::Exl3K6 {
+            return w.exl3_linear(self.g, self.k, r0, n, x, ldx, y, ldy, t, self.actq, None, false);
+        }
         if w.q6.is_some() {
             let gm = self.main.context("DSpark: Q6 planes off the main GPU")?;
             return gm.gemv_rows_q6(w, r0, n, x, y, t);

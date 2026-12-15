@@ -19,12 +19,13 @@ pub const MUL: u32 = 0x3A2F;
 const K_INV: u16 = 0x20e6;
 const K_BIAS: u16 = 0xca1e;
 
-/// twice the bits per weight (3, 4, 5) of a T16 type, or None
+/// Twice the bits per weight of a T16 or EXL3 matrix, or None.
 pub fn k2(ty: GType) -> Option<usize> {
     match ty {
         GType::T16K15 => Some(3),
         GType::T16K2 | GType::Exl3K2 => Some(4),
         GType::T16K25 | GType::Exl3K25 => Some(5),
+        GType::Exl3K6 => Some(12),
         _ => None,
     }
 }

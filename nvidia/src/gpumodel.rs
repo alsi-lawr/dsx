@@ -9,6 +9,7 @@ use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
 mod dspark;
+mod exl3;
 mod looped;
 mod prefill;
 mod vision;
@@ -339,6 +340,7 @@ pub struct Placement {
 }
 
 pub const KERNELS: &[&str] = &[
+    "exl3_dense_pre", "exl3_dense_post", "exl3_dense_gemv",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
@@ -1762,6 +1764,9 @@ impl<'m> GpuModel<'m> {
     /// y[t][ldy] (rows r0..r0+n of W) = W x[t][ldx], t <= 8
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_ld(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+        if w.ty == GType::Exl3K6 {
+            return w.exl3_linear(&self.g, &self.k, r0, n, x, ldx, y, ldy, t, self.actq.ptr, None, false);
+        }
         let kname = match w.ty {
             GType::Q8_0 if w.q8r => "gemv_q8r",
             GType::Q8_0 => "gemv_q8_0",

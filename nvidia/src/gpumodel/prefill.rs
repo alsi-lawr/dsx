@@ -552,6 +552,9 @@ impl GpuModel<'_> {
             // a few rows (verify passes, tiny chunks): decode's GEMV with n columns reads the weight once, no f16 copy
             return self.gemv_t(w, x, y, n);
         }
+        if w.ty == GType::Exl3K6 {
+            return w.exl3_linear(&self.g, &self.k, 0, w.rows, x, w.cols, y, w.rows, n, pb.act16.ptr, Some(pb.w16.ptr), false);
+        }
         if w.q6.is_some() {
             return self.gemm_q6(pb, w, 0, w.rows, w.cols, x, w.cols, y, w.rows, n);
         }
@@ -1021,6 +1024,10 @@ impl GpuModel<'_> {
             // a few rows: decode's GEMV reads the strided operands directly
             return self.gemv_rows_ld(w, r0, rows, x, ldx, y, ldy, n);
         }
+        if w.ty == GType::Exl3K6 {
+            anyhow::ensure!(k == w.cols, "EXL3 grouped input width");
+            return w.exl3_linear(&self.g, &self.k, r0, rows, x, ldx, y, ldy, n, pb.act16.ptr, Some(pb.w16.ptr), false);
+        }
         if w.q6.is_some() {
             return self.gemm_q6(pb, w, r0, rows, k, x, ldx, y, ldy, n);
         }
@@ -1288,21 +1295,24 @@ impl GpuModel<'_> {
         }
         self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
         let sd = &l.sh_down;
-        if sd.q6.is_some() {
-            // h16 is already f16: dequant + GEMM directly
-            let ([lo, hi, sc, d], _, dk) = sd.planes(0);
-            let kk = sd.cols;
-            self.g.launch(self.k[dk], ((kk as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(lo), Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(kk as i32)])?;
+        if sd.ty == GType::Exl3K6 {
+            sd.exl3_linear(&self.g, &self.k, 0, d, pb.h16.ptr, inter, pb.out.ptr, d, n, pb.act16.ptr, Some(pb.w16.ptr), true)?;
+        } else {
+            if sd.q6.is_some() {
+                // h16 is already f16: dequant + GEMM directly
+                let ([lo, hi, sc, d], _, dk) = sd.planes(0);
+                let kk = sd.cols;
+                self.g.launch(self.k[dk], ((kk as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(lo), Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(kk as i32)])?;
+            } else {
+                let (sdw, sds, sdid) = sd.ptrs(0);
+                self.g.launch(dq_kernel(&self.k, sdid, sd.cols), dq_grid(sdid, sd.rows, sd.cols), 256, 0, &[Arg::I(sdid), Arg::P(sdw), Arg::P(sds), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
+            }
+            if sd.act_fp8 {
+                // FP8 checkpoint: the down input is fake-quantized to FP8 first (bf16 h -> f32 -> fp8 -> f16)
+                bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
+            }
+            self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, pb.out.ptr, n, inter, d, d)?;
         }
-        let (sdw, sds, sdid) = sd.ptrs(0);
-        if sd.q6.is_none() {
-            self.g.launch(dq_kernel(&self.k, sdid, sd.cols), dq_grid(sdid, sd.rows, sd.cols), 256, 0, &[Arg::I(sdid), Arg::P(sdw), Arg::P(sds), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
-        }
-        if sd.act_fp8 {
-            // FP8 checkpoint: the down input is fake-quantized to FP8 first (bf16 h -> f32 -> fp8 -> f16)
-            bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
-        }
-        self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, pb.out.ptr, n, inter, d, d)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.w2, pb.h16.ptr, inter, true, pb.out.ptr, d, n, super::looped::Z_W2, lo.scale)?;
         }

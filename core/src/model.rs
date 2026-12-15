@@ -276,6 +276,8 @@ pub struct Mat {
     pub ty: GType,
     data: *const u8,
     scale: *const u8,
+    /// Nonzero when several complete EXL3 matrices share an upload.
+    slice_rows: usize,
     pub row0: usize,
     pub rows: usize,
     pub cols: usize,
@@ -288,10 +290,14 @@ unsafe impl Sync for Mat {}
 
 impl Mat {
     pub fn from_gguf(g: &Gguf, t: &TensorInfo) -> Mat {
-        Mat { name: t.name.clone(), ty: t.ty, data: g.bytes(t).as_ptr(), scale: std::ptr::null(), row0: 0, rows: t.n_rows(), cols: t.row_len(), act_fp8: false }
+        Mat { name: t.name.clone(), ty: t.ty, data: g.bytes(t).as_ptr(), slice_rows: 0, scale: std::ptr::null(), row0: 0, rows: t.n_rows(), cols: t.row_len(), act_fp8: false }
     }
     pub fn sub(&self, row0: usize, rows: usize) -> Mat {
-        assert!(row0 + rows <= self.row0 + self.rows || self.row0 == 0, "{}: sub rows out of range", self.name);
+        assert!(row0 <= self.rows && rows <= self.rows - row0, "{}: sub rows out of range", self.name);
+        if self.ty == GType::Exl3K6 {
+            let group = if self.slice_rows == 0 { self.rows } else { self.slice_rows };
+            assert!(rows > 0 && row0 % group == 0 && rows % group == 0, "{}: partial EXL3 projection", self.name);
+        }
         Mat { row0: self.row0 + row0, rows, ..self.clone() }
     }
     pub fn row_bytes(&self) -> usize {
@@ -299,6 +305,12 @@ impl Mat {
     }
     /// bytes of rows [row0, row0 + rows); for T16, the whole matrix (rows x cols) starting at row0
     pub fn bytes(&self) -> &[u8] {
+        if self.slice_rows != 0 {
+            let n = self.slice_rows;
+            assert!(self.row0 % n == 0 && self.rows % n == 0, "partial EXL3 projection");
+            let size = crate::t16::matrix_bytes(self.ty, self.cols, n);
+            return unsafe { std::slice::from_raw_parts(self.data.add(self.row0 / n * size), self.rows / n * size) };
+        }
         if crate::t16::k2(self.ty).is_some() {
             let mb = crate::t16::matrix_bytes(self.ty, self.cols, self.rows);
             assert!(self.row0 % self.rows == 0, "{}: a T16 matrix is used whole", self.name);
@@ -388,7 +400,11 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 fn mat_f32(m: &Mat) -> Vec<f32> {
     if m.ty.is_exl3() {
-        return crate::exl3::Matrix::from_expert(m.bytes(), m.ty, m.cols, m.rows).expand().into_iter().map(|h| h.to_f32()).collect();
+        let n = if m.slice_rows == 0 { m.rows } else { m.slice_rows };
+        let bytes = crate::t16::matrix_bytes(m.ty, m.cols, n);
+        return m.bytes().chunks_exact(bytes)
+            .flat_map(|b| crate::exl3::Matrix::from_packed(b, m.ty, m.cols, n).expand())
+            .map(|h| h.to_f32()).collect();
     }
     if crate::t16::k2(m.ty).is_some() {
         return crate::t16::dequant_effective(m.bytes(), m.ty, m.cols, m.rows);
@@ -679,24 +695,43 @@ impl Model {
         })
     }
 
-    /// DeepSeek's FP8/FP4 reference or an EXL3 mul1 pack with prepared dense matrices.
+    /// DeepSeek's FP8/FP4 reference or a native EXL3 mul1 pack.
     pub fn load_hf(dir: &Path) -> Result<Model> {
         let cfg = Config::from_hf(dir)?;
-        let mut st = SafeTensors::open(dir, &[])?;
+        let st = SafeTensors::open(dir, &[])?;
         let exl3 = st.tensors.contains_key("layers.0.ffn.experts.0.w1.trellis");
-        if exl3 {
-            st.add_file(&dir.join("dsx/dense.safetensors")).context("run dsx-exl3 on the checkpoint first")?;
-        }
+        let packed = |n: &str| exl3 && (n.ends_with(".attn.wo_a.weight") ||
+            st.tensors.contains_key(&format!("{}.trellis", n.trim_end_matches(".weight"))));
         let m = |n: &str| -> Result<Mat> {
-            if exl3 && n.contains(".ffn.experts.") {
-                let (ty, bytes, cols, rows) = crate::exl3::Matrix::expert(&st, n.trim_end_matches(".weight"))?;
-                let dims = if n.ends_with(".w2.weight") { (cfg.inter, cfg.dim) } else { (cfg.dim, cfg.inter) };
-                anyhow::ensure!((cols, rows) == dims, "{n}: expected {dims:?}, got {cols}x{rows}");
-                return Ok(Mat { name: n.to_owned(), ty, data: bytes.as_ptr(), scale: std::ptr::null(), row0: 0, rows, cols, act_fp8: false });
+            if !packed(n) {
+                return hf_mat(&st, n);
             }
-            hf_mat(&st, n)
+            let groups = if n.ends_with(".attn.wo_a.weight") { cfg.o_groups } else { 1 };
+            let (ty, bytes, cols, rows) = crate::exl3::Matrix::packed(&st, n.trim_end_matches(".weight"), groups)?;
+            let routed = n.contains(".ffn.experts.");
+            anyhow::ensure!(routed == (ty != GType::Exl3K6), "{n}: expected 2/2.5-bit routed or 6-bit dense EXL3");
+            let dims = if n.contains(".ffn.") {
+                if n.ends_with(".w2.weight") { (cfg.inter, cfg.dim) } else { (cfg.dim, cfg.inter) }
+            } else if n == "head.weight" {
+                (cfg.dim, cfg.vocab)
+            } else {
+                match n.split_once(".attn.").map(|p| p.1) {
+                    Some("wq_a.weight") => (cfg.dim, cfg.q_lora),
+                    Some("wq_b.weight") => (cfg.q_lora, cfg.n_heads * cfg.head_dim),
+                    Some("wo_a.weight") => (cfg.n_heads * cfg.head_dim / groups, cfg.o_lora * groups),
+                    Some("wo_b.weight") => (cfg.o_lora * cfg.o_groups, cfg.dim),
+                    Some("indexer.wq_b.weight") => (cfg.q_lora, cfg.idx_heads * cfg.idx_dim),
+                    Some("wkv.weight" | "compressor.wkv.weight" | "compressor.wgate.weight") => (cfg.dim, cfg.head_dim),
+                    _ => bail!("{n}: unknown EXL3 projection"),
+                }
+            };
+            anyhow::ensure!((cols, rows) == dims, "{n}: expected {dims:?}, got {cols}x{rows}");
+            let slice_rows = if groups == 1 { 0 } else { rows / groups };
+            Ok(Mat { name: n.to_owned(), ty, data: bytes.as_ptr(), scale: std::ptr::null(), slice_rows, row0: 0, rows, cols, act_fp8: false })
         };
-        let om = |n: &str| -> Result<Option<Mat>> { if st.tensors.contains_key(n) { Ok(Some(hf_mat(&st, n)?)) } else { Ok(None) } };
+        let om = |n: &str| -> Result<Option<Mat>> {
+            if st.tensors.contains_key(n) || packed(n) { Ok(Some(m(n)?)) } else { Ok(None) }
+        };
         let v = |n: &str| -> Result<Vec<f32>> { Ok(mat_f32(&hf_mat(&st, n)?)) };
         let ov = |n: &str| -> Result<Option<Vec<f32>>> { om(n)?.map(|x| Ok(mat_f32(&x))).transpose() };
         let mut layers = vec![];
@@ -809,7 +844,7 @@ fn hf_mat(st: &SafeTensors, name: &str) -> Result<Mat> {
         "F32" => (GType::F32, cols, std::ptr::null(), false),
         d => bail!("{name}: dtype {d}"),
     };
-    Ok(Mat { name: name.to_string(), ty, data: st.bytes(t).as_ptr(), scale, row0: 0, rows, cols, act_fp8: act })
+    Ok(Mat { name: name.to_string(), ty, data: st.bytes(t).as_ptr(), slice_rows: 0, scale, row0: 0, rows, cols, act_fp8: act })
 }
 
 // ------------------------------------------------------------------ reference forward state

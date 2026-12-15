@@ -94,11 +94,12 @@ pub enum GType {
     /// Native EXL3 safetensors. The numeric IDs are internal device dispatch tags.
     Exl3K2 = 1013,
     Exl3K25 = 1014,
+    Exl3K6 = 1015,
 }
 
 impl GType {
     pub fn is_exl3(self) -> bool {
-        matches!(self, Self::Exl3K2 | Self::Exl3K25)
+        matches!(self, Self::Exl3K2 | Self::Exl3K25 | Self::Exl3K6)
     }
 
     pub fn from_id(id: u32) -> Result<GType> {
@@ -126,6 +127,7 @@ impl GType {
             1012 => GType::T16K25,
             1013 => GType::Exl3K2,
             1014 => GType::Exl3K25,
+            1015 => GType::Exl3K6,
             _ => bail!("unsupported ggml type {id}"),
         })
     }
@@ -155,6 +157,7 @@ impl GType {
             GType::T16K15 => (16, 3),
             GType::T16K2 | GType::Exl3K2 => (4, 1),
             GType::T16K25 | GType::Exl3K25 => (16, 5),
+            GType::Exl3K6 => (4, 3),
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {

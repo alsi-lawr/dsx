@@ -1,4 +1,4 @@
-//! EXL3 mul1. Each native expert occupies adjacent suh, svh, mul1 and trellis tensors.
+//! EXL3 mul1. Each packed matrix occupies adjacent suh, svh, mul1 and trellis tensors.
 //! The circular streams use tensor-core positions within a tile, unlike DSX T16.
 use crate::{gguf::GType, numerics::fwht_blocks, safetensors::SafeTensors};
 use anyhow::{Result, ensure};
@@ -10,7 +10,10 @@ pub const MUL: u32 = 0x83dc_d12d;
 pub fn value(state: u32) -> f32 {
     let p = state.wrapping_mul(MUL);
     let b = p.to_le_bytes().into_iter().map(u32::from).sum::<u32>();
-    f16::from_f32((1024 + b) as f32 * f16::from_bits(0x1eee).to_f32() + f16::from_bits(0xc931).to_f32()).to_f32()
+    f16::from_f32(
+        (1024 + b) as f32 * f16::from_bits(0x1eee).to_f32() + f16::from_bits(0xc931).to_f32(),
+    )
+    .to_f32()
 }
 
 pub fn state(tile: &[u8], k2: usize, t: usize) -> u32 {
@@ -57,7 +60,9 @@ impl<'a> Matrix<'a> {
         );
         let (suh, svh, trellis) = (st.bytes(a), st.bytes(b), st.bytes(tr));
         ensure!(
-            suh.len() == 2 * k && svh.len() == 2 * n && trellis.len() == crate::t16::trellis_bytes(k2, k, n),
+            suh.len() == 2 * k
+                && svh.len() == 2 * n
+                && trellis.len() == crate::t16::trellis_bytes(k2, k, n),
             "{prefix}: invalid byte ranges"
         );
         Ok(Self {
@@ -70,26 +75,54 @@ impl<'a> Matrix<'a> {
         })
     }
 
-    pub fn expert(st: &'a SafeTensors, prefix: &str) -> Result<(GType, &'a [u8], usize, usize)> {
-        let x = Self::read(st, prefix)?;
+    /// The grouped output projection is a sequence of equally sized matrices,
+    /// each with its own scales and trellis. Prove adjacency in one mmap before
+    /// constructing the single slice used for upload.
+    pub fn packed(
+        st: &'a SafeTensors,
+        prefix: &str,
+        groups: usize,
+    ) -> Result<(GType, &'a [u8], usize, usize)> {
+        ensure!(groups > 0, "{prefix}: empty group");
+        let name = |i| {
+            if groups == 1 {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}.slice.{i}")
+            }
+        };
+        let first = name(0);
+        let x = Self::read(st, &first)?;
         let ty = match x.k2 {
             4 => GType::Exl3K2,
             5 => GType::Exl3K25,
-            _ => anyhow::bail!("{prefix}: expected 2 or 2.5 bpw experts"),
+            12 => GType::Exl3K6,
+            _ => anyhow::bail!("{prefix}: unsupported bit width"),
         };
-        let mut region = st.get(&format!("{prefix}.suh"))?.clone();
-        for part in ["svh", "mul1", "trellis"] {
-            let t = st.get(&format!("{prefix}.{part}"))?;
-            ensure!(
-                t.file == region.file && t.start == region.end,
-                "{prefix}: expert pieces must be contiguous in suh, svh, mul1, trellis order"
-            );
-            region.end = t.end;
+        let mut region = st.get(&format!("{first}.suh"))?.clone();
+        region.end = region.start;
+        for i in 0..groups {
+            let p = name(i);
+            if i > 0 {
+                let part = Self::read(st, &p)?;
+                ensure!(
+                    (part.k, part.n, part.k2) == (x.k, x.n, x.k2),
+                    "{p}: mismatched projection slices"
+                );
+            }
+            for part in ["suh", "svh", "mul1", "trellis"] {
+                let t = st.get(&format!("{p}.{part}"))?;
+                ensure!(
+                    t.file == region.file && t.start == region.end,
+                    "{p}: noncontiguous EXL3 {part}"
+                );
+                region.end = t.end;
+            }
         }
-        Ok((ty, st.bytes(&region), x.k, x.n))
+        Ok((ty, st.bytes(&region), x.k, x.n * groups))
     }
 
-    pub fn from_expert(bytes: &'a [u8], ty: GType, k: usize, n: usize) -> Self {
+    pub fn from_packed(bytes: &'a [u8], ty: GType, k: usize, n: usize) -> Self {
         let k2 = crate::t16::k2(ty).unwrap();
         let (suh, tail) = bytes.split_at(2 * k);
         let (svh, tail) = tail.split_at(2 * n);
@@ -114,34 +147,38 @@ impl<'a> Matrix<'a> {
         };
         let (a, b) = (scales(self.suh), scales(self.svh));
         let mut out = vec![f16::ZERO; k * n];
-        out.par_chunks_mut(k * 128).enumerate().for_each(|(ob, rows)| {
-            let mut v = vec![0f32; 128 * 128];
-            for ib in 0..k / 128 {
-                for i in 0..8 {
-                    for j in 0..8 {
-                        let p = ((ib * 8 + i) * (n / 16) + ob * 8 + j) * 16 * k2;
-                        let tile = &self.trellis[p..p + 16 * k2];
-                        for r in 0..16 {
-                            for c in 0..16 {
-                                v[(16 * i + r) * 128 + 16 * j + c] = value(state(tile, k2, position(r, c)));
+        out.par_chunks_mut(k * 128)
+            .enumerate()
+            .for_each(|(ob, rows)| {
+                let mut v = vec![0f32; 128 * 128];
+                for ib in 0..k / 128 {
+                    for i in 0..8 {
+                        for j in 0..8 {
+                            let p = ((ib * 8 + i) * (n / 16) + ob * 8 + j) * 16 * k2;
+                            let tile = &self.trellis[p..p + 16 * k2];
+                            for r in 0..16 {
+                                for c in 0..16 {
+                                    v[(16 * i + r) * 128 + 16 * j + c] =
+                                        value(state(tile, k2, position(r, c)));
+                                }
                             }
                         }
                     }
-                }
-                fwht_blocks(&mut v);
-                for i in 0..128 {
-                    for j in 0..i {
-                        v.swap(i * 128 + j, j * 128 + i);
-                    }
-                }
-                fwht_blocks(&mut v);
-                for j in 0..128 {
+                    fwht_blocks(&mut v);
                     for i in 0..128 {
-                        rows[j * k + ib * 128 + i] = f16::from_f32(v[j * 128 + i] * a[ib * 128 + i] * b[ob * 128 + j]);
+                        for j in 0..i {
+                            v.swap(i * 128 + j, j * 128 + i);
+                        }
+                    }
+                    fwht_blocks(&mut v);
+                    for j in 0..128 {
+                        for i in 0..128 {
+                            rows[j * k + ib * 128 + i] =
+                                f16::from_f32(v[j * 128 + i] * a[ib * 128 + i] * b[ob * 128 + j]);
+                        }
                     }
                 }
-            }
-        });
+            });
         out
     }
 }
