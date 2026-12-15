@@ -46,6 +46,8 @@ pub struct SpecControl {
     /// written off on its prior alone; every EXPLORE_EVERY passes the next longer draft is tried when close
     measured: Vec<bool>,
     passes: usize,
+    /// Tokens sent to verification and accepted since the request began.
+    pub(crate) draft_counts: (usize, usize),
     /// tokens decoded since a pass last paid (learned across requests and restarts, see `Learned`)
     pub since_paid: u64,
     /// end to end, like the tiering: windows of WINDOW tokens alternate between drafting allowed (on) and not (off);
@@ -136,6 +138,7 @@ impl SpecControl {
             conf_paid: 1.0,
             measured: vec![false; max + 2],
             passes: 0,
+            draft_counts: (0, 0),
             since_paid: 0,
             on: true,
             win_tok: 0,
@@ -159,6 +162,7 @@ impl SpecControl {
 
     /// A request starts: its prompt's trigrams are what the answer may copy
     pub fn begin(&mut self, prompt: &[u32]) {
+        self.draft_counts = (0, 0);
         self.seen3.clear();
         for w in prompt.windows(3) {
             self.seen3.insert(Self::tri(w[0], w[1], w[2]));
@@ -412,6 +416,8 @@ impl SpecControl {
             self.measured[l + 1] = true;
         }
         self.passes += 1;
+        self.draft_counts.0 += l;
+        self.draft_counts.1 += j;
         for i in 0..l.min(j + 1) {
             Self::ema(&mut self.hit[i], if i < j { 1.0 } else { 0.0 }, 0.15);
         }
@@ -449,6 +455,17 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_counts_are_per_request() {
+        let mut c = super::SpecControl::new(5);
+        c.begin(&[1, 2, 3]);
+        c.note_pass(3, 2, 9.0, 50.0);
+        c.note_pass(2, 0, 9.0, 40.0);
+        assert_eq!(c.draft_counts, (5, 2));
+        c.begin(&[4, 5]);
+        assert_eq!(c.draft_counts, (0, 0));
+    }
+
     #[test]
     fn finds_the_newest_continuation() {
         let c = [1, 2, 3, 9, 9, 1, 2, 3, 7, 8, 5, 1, 2, 3];

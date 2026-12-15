@@ -446,6 +446,9 @@ struct CachedMock {
 }
 
 impl Engine for CachedMock {
+    fn last_draft_counts(&self) -> Option<(usize, usize)> {
+        Some((5, 3))
+    }
     fn generate(&mut self, prompt: &[u32], p: &dsx_core::server::GenParams, emit: &mut dyn FnMut(u32) -> bool) -> anyhow::Result<dsx_core::server::Finish> {
         self.inner.generate(prompt, p, emit)
     }
@@ -476,6 +479,9 @@ async fn usage_reports_cached_prompt_tokens() {
     assert_eq!(r["usage"]["prompt_cache_miss_tokens"].as_u64().unwrap() + 7, r["usage"]["prompt_tokens"].as_u64().unwrap());
     let (_, text) = post(&base, "/v1/chat/completions", json!({"model": "m", "stream": true,
         "stream_options": {"include_usage": true}, "messages": msgs})).await;
+    let timing = sse(&text).into_iter().find_map(|(_, d)| d.get("timings").cloned()).unwrap();
+    assert_eq!(timing["draft_n"], 5);
+    assert_eq!(timing["draft_n_accepted"], 3);
     let u = sse(&text).into_iter().filter_map(|(_, d)| d.get("usage").filter(|u| u.is_object()).cloned()).last().unwrap();
     assert_eq!(u["prompt_cache_hit_tokens"], 7);
     assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 7);

@@ -476,6 +476,10 @@ impl<F: Fn(usize) -> InferenceChunk + Unpin> Stream for ReadyFirst<F> {
                     this.ready_sent = true;
                     return Poll::Ready(Some((this.ready)(cached_prompt_tokens)));
                 }
+                Some(Event::DraftCounts { verified, accepted }) => {
+                    this.timing.lock().unwrap().draft_counts = Some((verified, accepted));
+                    continue;
+                }
                 Some(Event::Token(t)) => {
                     this.timing.lock().unwrap().token();
                     Some(InferenceChunk::Token { token_id: t })
@@ -507,11 +511,12 @@ struct Timing {
     first: Option<std::time::Instant>,
     last: Option<std::time::Instant>,
     n: usize,
+    draft_counts: Option<(usize, usize)>,
 }
 
 impl Timing {
     fn new() -> Self {
-        Self { start: std::time::Instant::now(), first: None, last: None, n: 0 }
+        Self { start: std::time::Instant::now(), first: None, last: None, n: 0, draft_counts: None }
     }
     fn token(&mut self) {
         let t = std::time::Instant::now();
@@ -526,12 +531,17 @@ impl Timing {
         // the first token comes with the prefill; decode speed is over the tokens after it
         let predicted_ms = match (self.first, self.last) { (Some(f), Some(l)) => ms(f, l), _ => 0.0 };
         let dn = self.n.saturating_sub(1);
-        json!({
+        let mut timing = json!({
             "prompt_n": n_prompt, "prompt_ms": prompt_ms,
             "prompt_per_second": if prompt_ms > 0.0 { n_prompt as f64 * 1e3 / prompt_ms } else { 0.0 },
             "predicted_n": self.n, "predicted_ms": predicted_ms,
             "predicted_per_second": if predicted_ms > 0.0 { dn as f64 * 1e3 / predicted_ms } else { 0.0 },
-        })
+        });
+        if let Some((verified, accepted)) = self.draft_counts {
+            timing["draft_n"] = json!(verified);
+            timing["draft_n_accepted"] = json!(accepted);
+        }
+        timing
     }
 }
 

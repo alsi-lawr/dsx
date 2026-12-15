@@ -58,6 +58,10 @@ pub trait Engine: Send {
         let _ = cached;
         self.generate(prompt, p, emit)
     }
+    /// Verified and accepted draft tokens on the last request, if a drafter was loaded.
+    fn last_draft_counts(&self) -> Option<(usize, usize)> {
+        None
+    }
     /// Timings/cache stats of the last `generate` call.
     fn last_stats(&self) -> GenStats {
         GenStats::default()
@@ -97,6 +101,7 @@ pub enum Event {
     /// The prompt is processed; `cached_prompt_tokens` of it came from a cache. Sent at most once, before any token.
     Prefilled { cached_prompt_tokens: usize },
     Token(u32),
+    DraftCounts { verified: usize, accepted: usize },
     Done { finish: Finish },
     Error(String),
 }
@@ -245,6 +250,11 @@ fn run_job(engine: &mut dyn Engine, job: Job) {
         Ok(f) => {
             // the worker's own stop/length/disconnect checks win over what the engine says
             let f = if hit_stop { Finish::Stop } else if hit_len { Finish::Length } else if gone { Finish::Cancelled } else { f };
+            if params.max_new > 0 {
+                if let Some((verified, accepted)) = engine.last_draft_counts() {
+                    let _ = tx.send(Event::DraftCounts { verified, accepted });
+                }
+            }
             let _ = tx.send(Event::Done { finish: f });
             format!("{f:?}")
         }

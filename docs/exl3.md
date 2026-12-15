@@ -24,7 +24,12 @@ target/release/dsx-server --model "$model" --tokenizer "$model/tokenizer.json" \
 ```
 
 The example targets two RTX 3090s. Adjust the architecture, context and pinned RAM arena for the host.
-The checkpoint omits draft layers. This path targets text generation with standard routing and no draft model.
+For [DSpark](dspark.md), put the official **1214** config, index and shards 44–46 in a separate
+`$model/dspark` directory and add `--dspark "$model/dspark"` to the server command.
+Keep the EXL3 index at the root. The official index covers the draft weights.
+DSX chooses when to draft based on repeated text and measured speed. With a drafter loaded,
+the final streamed chat timings include `draft_n` and `draft_n_accepted` for that request.
+Both can be zero on new text.
 An optional `--rank` file uses the usual DSX list of layer, expert and count triples.
 
 ## Validation

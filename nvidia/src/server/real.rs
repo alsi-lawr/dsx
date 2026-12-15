@@ -383,6 +383,10 @@ impl Engine for Real {
         })
     }
 
+    fn last_draft_counts(&self) -> Option<(usize, usize)> {
+        self.spec.as_ref().map(|(_, ctl)| ctl.draft_counts)
+    }
+
     fn last_stats(&self) -> GenStats {
         GenStats { prefill: self.stats.prefill, decode: self.stats.decode, cached_prompt_tokens: self.stats.cached_prompt_tokens }
     }
