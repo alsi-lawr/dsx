@@ -346,6 +346,13 @@ pub fn matvec(w: &Mat, x: &[f32], y: &mut [f32]) {
     } else {
         x
     };
+    if w.ty.is_exl3() {
+        let v = mat_f32(w);
+        for (dst, row) in y.iter_mut().zip(v.chunks_exact(w.cols)) {
+            *dst = row.iter().zip(x).map(|(a, b)| a * b).sum();
+        }
+        return;
+    }
     if crate::t16::k2(w.ty).is_some() {
         // no rows to decode one at a time: walk the trellis tile by tile
         y.copy_from_slice(&crate::t16::matvec(w.bytes(), w.ty, w.cols, w.rows, x));
@@ -380,6 +387,9 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn mat_f32(m: &Mat) -> Vec<f32> {
+    if m.ty.is_exl3() {
+        return crate::exl3::Matrix::from_expert(m.bytes(), m.ty, m.cols, m.rows).expand().into_iter().map(|h| h.to_f32()).collect();
+    }
     if crate::t16::k2(m.ty).is_some() {
         return crate::t16::dequant_effective(m.bytes(), m.ty, m.cols, m.rows);
     }
@@ -541,14 +551,27 @@ fn experts_of(g: &Gguf, l: usize, cfg: &Config) -> Result<Vec<Expert>> {
         .collect()
 }
 
-fn engram_tables(cfg: &Config, dir: &Path) -> Result<EngramTables> {
+fn engram_tables(cfg: &Config, dir: &Path, external: bool) -> Result<EngramTables> {
     let names: Vec<(String, String)> = cfg
         .engram_layers
         .iter()
         .map(|l| (format!("layers.{l}.engram.embed.weight"), format!("layers.{l}.engram.embed.scale")))
         .collect();
     let want: Vec<&str> = names.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
-    let st = SafeTensors::open(dir, &want)?;
+    let st = if external {
+        let mut tables = SafeTensors::open_file(&dir.join("model-00047-of-00048.safetensors"))?;
+        tables.add_file(&dir.join("model-00048-of-00048.safetensors"))?;
+        for (i, (weight, scale)) in names.iter().enumerate() {
+            let rows = cfg.engram_rows[i] as usize;
+            let (w, s) = (tables.get(weight)?, tables.get(scale)?);
+            anyhow::ensure!(w.dtype == "F8_E4M3" && s.dtype == "F8_E8M0" && w.shape == [rows, cfg.engram_dim] &&
+                s.shape == [rows, cfg.engram_dim / 32] && w.end - w.start == rows * cfg.engram_dim &&
+                s.end - s.start == rows * cfg.engram_dim / 32, "incompatible Engram tables for {weight}");
+        }
+        tables
+    } else {
+        SafeTensors::open(dir, &want)?
+    };
     st.advise_random();
     Ok(EngramTables::Fp8 { st, names })
 }
@@ -642,7 +665,7 @@ impl Model {
                 let (mat, row0) = table(&g, t)?;
                 Some(EngramTables::Table { mat, row0, _file: None })
             }
-            (d, None) => d.map(|d| engram_tables(&cfg, d)).transpose()?,
+            (d, None) => d.map(|d| engram_tables(&cfg, d, false)).transpose()?,
         };
         Ok(Model {
             embed: m("token_embd.weight")?,
@@ -656,11 +679,23 @@ impl Model {
         })
     }
 
-    /// DeepSeek's own checkpoint (FP8 dense, FP4 experts): the exact reference. Engram from the same dir.
+    /// DeepSeek's FP8/FP4 reference or an EXL3 mul1 pack with prepared dense matrices.
     pub fn load_hf(dir: &Path) -> Result<Model> {
         let cfg = Config::from_hf(dir)?;
-        let st = SafeTensors::open(dir, &[])?;
-        let m = |n: &str| -> Result<Mat> { hf_mat(&st, n) };
+        let mut st = SafeTensors::open(dir, &[])?;
+        let exl3 = st.tensors.contains_key("layers.0.ffn.experts.0.w1.trellis");
+        if exl3 {
+            st.add_file(&dir.join("dsx/dense.safetensors")).context("run dsx-exl3 on the checkpoint first")?;
+        }
+        let m = |n: &str| -> Result<Mat> {
+            if exl3 && n.contains(".ffn.experts.") {
+                let (ty, bytes, cols, rows) = crate::exl3::Matrix::expert(&st, n.trim_end_matches(".weight"))?;
+                let dims = if n.ends_with(".w2.weight") { (cfg.inter, cfg.dim) } else { (cfg.dim, cfg.inter) };
+                anyhow::ensure!((cols, rows) == dims, "{n}: expected {dims:?}, got {cols}x{rows}");
+                return Ok(Mat { name: n.to_owned(), ty, data: bytes.as_ptr(), scale: std::ptr::null(), row0: 0, rows, cols, act_fp8: false });
+            }
+            hf_mat(&st, n)
+        };
         let om = |n: &str| -> Result<Option<Mat>> { if st.tensors.contains_key(n) { Ok(Some(hf_mat(&st, n)?)) } else { Ok(None) } };
         let v = |n: &str| -> Result<Vec<f32>> { Ok(mat_f32(&hf_mat(&st, n)?)) };
         let ov = |n: &str| -> Result<Option<Vec<f32>>> { om(n)?.map(|x| Ok(mat_f32(&x))).transpose() };
@@ -717,7 +752,7 @@ impl Model {
                 engram_qk,
             });
         }
-        let engram = Some(engram_tables(&cfg, dir)?);
+        let engram = Some(engram_tables(&cfg, dir, exl3)?);
         Ok(Model {
             embed: m("embed.weight")?,
             out_norm: v("norm.weight")?,

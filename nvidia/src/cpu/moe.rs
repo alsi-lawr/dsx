@@ -29,7 +29,7 @@ impl ExpertW<'_> {
     pub fn inter(&self, dim: usize) -> usize {
         if let Some(k2) = crate::t16::k2(self.gu) {
             // trellis | suh | svh: dim * inter * k2 / 16 + 2 dim + 2 inter bytes
-            return (self.gate.len() - 2 * dim) / (dim * k2 / 16 + 2);
+            return (self.gate.len() - 2 * dim - 4 * usize::from(self.gu.is_exl3())) / (dim * k2 / 16 + 2);
         }
         self.gate.len() / self.gu.row_bytes(dim)
     }
@@ -257,6 +257,7 @@ impl CpuMoe {
         let ne = ex.len();
         for e in ex {
             assert_eq!(e.inter(dim), inter);
+            assert_eq!((e.gu.is_exl3(), e.dn.is_exl3()), (ex[0].gu.is_exl3(), ex[0].gu.is_exl3()));
             assert!(crate::t16::k2(e.gu).is_some() && crate::t16::k2(e.dn).is_some(), "T16 mixed with other expert types");
         }
         let toks: Vec<Vec<usize>> = (0..ne).map(|e| (0..t).filter(|&j| w[e * t + j] != 0.0).collect()).collect();
@@ -269,6 +270,7 @@ impl CpuMoe {
             for j in 0..tk.len() {
                 let i = e * MAX_TOKENS + j;
                 for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
+                    a.exl3 = ex[e].gu.is_exl3();
                     a.x4.resize(k / 2, 0);
                     a.x8.resize(k / 2, 0);
                     if super::t16k::mul1() {
@@ -312,7 +314,8 @@ impl CpuMoe {
         let (big, nbig) = ((cols - tail) / 4, ne * (cols - tail) / 4);
         let ntail = tail / tw;
         let work = |c: &Ctx| unsafe {
-            use super::t16k::{gemv_multi, gemv_multi_groups, mul1, post_block, prep_group, scales};
+            use super::t16k::{gemv_multi, gemv_multi_groups, mul1, post_block, prep_group};
+            let scales = if ex[0].gu.is_exl3() { super::exl3::scales } else { super::t16k::scales };
             let (ag, au, ad, gb, ub, hb, outp) = (&ag, &au, &ad, &gb, &ub, &hb, &outp);
             t16prof::mark(c.id, 0);
             // 1. x for gate and up

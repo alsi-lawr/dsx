@@ -1,5 +1,8 @@
 <h1 align="center">dsx</h1>
 
+This branch adds NVIDIA and CPU support for [DeepSeek V4.1 Flash 1214 EXL3 2.25 bpw](docs/exl3.md).
+The original T16 instructions follow below.
+
 <p align="center"><b>DeepSeek-V4.1-Flash-1017 (552 B + 196 B Engram) on your old gaming PC</b><br>
 two RTX 3090s and 128 GB of RAM · 40+ tokens/s decode · 1,000+ tokens/s prefill measured · full routing, no expert pruning · OpenAI- and
 Anthropic-compatible API · chat in the browser, pictures, thinking levels</p>

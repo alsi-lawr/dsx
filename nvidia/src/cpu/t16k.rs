@@ -40,6 +40,7 @@ pub fn mul1() -> bool {
 /// vpdpbusd of two windows' product bytes [lo_i hi_i lo_i+1 hi_i+1] gives q_i b_i + q_i+1 b_i+1; d / s per 256 inputs
 #[derive(Default, Clone)]
 pub struct Act {
+    pub exl3: bool,
     pub x4: Vec<i32>,
     /// AVX2 only: x8[i / 2] = i16 pair [q_i, q_i+1] for even i, the vpmaddwd multiplier of the byte-pair sums
     pub x8: Vec<i32>,
@@ -128,6 +129,9 @@ pub fn gemv(m: &[u8], k2: usize, k: usize, n: usize, a: &Act, nb0: usize, nb1: u
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_groups(m: &[u8], k2: usize, k: usize, n: usize, a: &Act, nb0: usize, nb1: usize, out: &mut [f32], g0: usize, g1: usize) {
     assert!(g0 < g1 && g1 <= k / 256);
+    if a.exl3 {
+        return super::exl3::gemv(m, k2, k, n, a, nb0, nb1, out, g0, g1);
+    }
     if mul1() {
         assert!(g0 == 0 && g1 == k / 256, "mul1: whole matrices only");
         return match isa() {
@@ -162,7 +166,7 @@ pub fn gemv_multi(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act], nb0: u
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_multi_groups(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
     assert!(g0 < g1 && g1 <= k / 256);
-    if !mul1() && multi() {
+    if !acts.first().is_some_and(|a| a.exl3) && !mul1() && multi() {
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Vnni => return unsafe { vnni::gemv_multi(m, k2, k, n, acts, nb0, nb1, outs, g0, g1) },
@@ -801,6 +805,7 @@ mod tests {
             let ty = t16::ty_for_k2(k2).unwrap();
             let m: Vec<u8> = (0..t16::matrix_bytes(ty, k, n)).map(|_| rng(&mut seed) as u8).collect();
             let mut a = Act {
+                exl3: false,
                 x4: vec![0; k / 2],
                 x8: vec![0; k / 2],
                 x1: vec![0; k],
@@ -1253,7 +1258,7 @@ mod compact_tests {
             for mode in 0..4 {
                 let m: Vec<u8> = (0..t16::matrix_bytes(t16::ty_for_k2(3).unwrap(), k, n))
                     .map(|_| if mode == 1 { 255 } else { next(&mut seed) as u8 }).collect();
-                let mut a = Act { x4: vec![0; k / 2], x8: vec![0; k / 2], x1: vec![], xm1: vec![], d: vec![0.017; k / 256], s: vec![0; k / 256] };
+                let mut a = Act { exl3: false, x4: vec![0; k / 2], x8: vec![0; k / 2], x1: vec![], xm1: vec![], d: vec![0.017; k / 256], s: vec![0; k / 256] };
                 for i in 0..k {
                     let q = match mode { 0 => 0, 1 => if i % 2 == 0 { -128 } else { 127 }, _ => (next(&mut seed) % 256) as i32 - 128 };
                     let b = (q & 255) as u32;
@@ -1296,7 +1301,7 @@ mod compact_tests {
                 m[tile * 48 + bit / 8] = 1 << (bit % 8);
                 for row in 0..16 {
                     for q in [-128i32, 1, 127] {
-                        let mut a = Act { x4: vec![0; k / 2], x8: vec![0; k / 2], x1: vec![], xm1: vec![], d: vec![1.0], s: vec![q] };
+                        let mut a = Act { exl3: false, x4: vec![0; k / 2], x8: vec![0; k / 2], x1: vec![], xm1: vec![], d: vec![1.0], s: vec![q] };
                         let i = 16 * tile + row;
                         let b = (q & 255) as u32;
                         a.x4[i / 2] = ((b | b << 8) << (16 * (i % 2))) as i32;

@@ -598,7 +598,7 @@ impl<'m> GpuModel<'m> {
             hid_pre_span: (0, 0),
             candidates: vec![],
             engram_hist: vec![],
-            cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) {
+            cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) || m.layers[0].experts[0].gate.ty.is_exl3() {
                 let topo = crate::cpu::pool::topology(); // first use: before this thread pins itself
                 crate::cpu::pool::pin_to(topo.main); // the caller spins too; keep it off the workers' cores
                 Some(crate::cpu::moe::CpuMoe::new(crate::cpu::pool::Pool::new(

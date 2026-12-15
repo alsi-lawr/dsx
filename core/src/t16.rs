@@ -23,8 +23,8 @@ const K_BIAS: u16 = 0xca1e;
 pub fn k2(ty: GType) -> Option<usize> {
     match ty {
         GType::T16K15 => Some(3),
-        GType::T16K2 => Some(4),
-        GType::T16K25 => Some(5),
+        GType::T16K2 | GType::Exl3K2 => Some(4),
+        GType::T16K25 | GType::Exl3K25 => Some(5),
         _ => None,
     }
 }
@@ -47,7 +47,7 @@ pub fn trellis_bytes(k2: usize, k: usize, n: usize) -> usize {
 /// bytes of one stored matrix: trellis, then suh (f16 per input), then svh (f16 per output)
 pub fn matrix_bytes(ty: GType, k: usize, n: usize) -> usize {
     let k2 = k2(ty).expect("not a T16 type");
-    trellis_bytes(k2, k, n) + 2 * k + 2 * n
+    trellis_bytes(k2, k, n) + 2 * k + 2 * n + if ty.is_exl3() { 4 } else { 0 }
 }
 
 /// bytes per tile

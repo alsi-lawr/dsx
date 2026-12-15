@@ -96,6 +96,7 @@ pub struct GpuExperts {
     swap: Option<Swapper>,
     /// per layer: (gate / up, down) bits x 2 when the layer's experts are T16
     t16: Vec<Option<(usize, usize)>>,
+    exl3: bool,
     t16b: Option<T16Bufs>,
     /// k-splits of this store's T16 decode GEMVs (gate/up, down), see `t16_split`
     t16_split: (usize, usize),
@@ -287,7 +288,8 @@ fn repack_on(g: &Gpu, side: bool, t: GType, src: u64, dst: u64, rows: usize, k: 
         let words = crate::t16::matrix_bytes(t, k, rows) / 4;
         let args = [Arg::I(k2 as i32), Arg::P(src), Arg::P(dst), Arg::I(k as i32), Arg::I(rows as i32)];
         let grid = ((words as u32).div_ceil(256), 1, 1);
-        return if side { g.launch_side(g.kernel("repack_t16")?, grid, 256, 0, &args) } else { g.launch(g.kernel("repack_t16")?, grid, 256, 0, &args) };
+        let kernel = g.kernel(if t.is_exl3() { "repack_exl3" } else { "repack_t16" })?;
+        return if side { g.launch_side(kernel, grid, 256, 0, &args) } else { g.launch(kernel, grid, 256, 0, &args) };
     }
     let blocks = rows * k / t.block().0;
     let args = [Arg::I(t as u32 as i32), Arg::P(src), Arg::P(dst), Arg::I(rows as i32), Arg::I(k as i32)];
@@ -375,6 +377,8 @@ impl GpuExperts {
         for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "moe_gu_fast", "moe_down_fast"] {
             k.insert(n, g.kernel(n)?);
         }
+        let exl3 = items.first().is_some_and(|(_, x)| x.gu.is_exl3());
+        anyhow::ensure!(items.iter().all(|(_, x)| x.gu.is_exl3() == exl3 && x.dn.is_exl3() == exl3), "mixed EXL3 and non-EXL3 experts");
         let mut t16 = vec![None; c.n_layers];
         for ((l, _), x) in items {
             if let (Some(a), Some(b)) = (crate::t16::k2(x.gu), crate::t16::k2(x.dn)) {
@@ -392,7 +396,7 @@ impl GpuExperts {
         };
         let (cgu, cd) = if split == T16Split::Auto { (T16_SGU_MAX, T16_SD_MAX) } else { (sgu, sd) };
         let t16b = if t16.iter().any(|v| v.is_some()) {
-            for n in ["t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
+            for n in ["exl3d_gemv_4", "exl3d_gemv_5", "t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
                 k.insert(n, g.kernel(n)?);
             }
             let (p, d, i) = (MAXT * MAXK, c.dim, c.inter);
@@ -458,6 +462,7 @@ impl GpuExperts {
             fast,
             swap: None,
             t16,
+            exl3,
             t16b,
             t16_split: (sgu, sd),
         };
@@ -831,7 +836,13 @@ impl GpuExperts {
         // DSX_T16_GEMV=0: the GEMV before cp.async staging (same launch and output bits; for A/Bs). SM70 has no
         // cp.async: there the plain kernel is picked by the device arch at run time (the env still overrides).
         let old = g.is_pre_sm80() || std::env::var("DSX_T16_GEMV").is_ok_and(|v| v == "0");
-        let gemv = |k2: usize| self.k[if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
+        let gemv = |k2: usize| self.k[if self.exl3 {
+            ["exl3d_gemv_4", "exl3d_gemv_5"][k2 - 4]
+        } else if old {
+            ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"][k2 - 3]
+        } else {
+            ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"][k2 - 3]
+        }];
         for (role, xp, xd, xs) in [(0, b.xpg, b.xdg, b.xsg), (1, b.xpu, b.xdu, b.xsu)] {
             g.launch(self.k["t16d_prep"], blocks(picks * dim / 256), 128, 0, &[Arg::P(x), Arg::I(0), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg as i32), Arg::P(xp), Arg::P(xd), Arg::P(xs)])?;
         }

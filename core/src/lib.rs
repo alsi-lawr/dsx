@@ -3,6 +3,7 @@
 //! reference, and the OpenAI / Anthropic compatible server that drives any `server::Engine`.
 
 pub mod dspark;
+pub mod exl3;
 pub mod formats;
 pub mod gguf;
 pub mod iqgrid;

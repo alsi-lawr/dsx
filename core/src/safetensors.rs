@@ -60,7 +60,7 @@ impl SafeTensors {
         Ok(st)
     }
 
-    fn add_file(&mut self, p: &Path) -> Result<()> {
+    pub(crate) fn add_file(&mut self, p: &Path) -> Result<()> {
         let fi = self.files.len();
         let file = File::open(p).with_context(|| format!("open {}", p.display()))?;
         let map = unsafe { Mmap::map(&file)? };
@@ -78,7 +78,7 @@ impl SafeTensors {
                 start: 8 + n + off[0].as_u64().unwrap() as usize,
                 end: 8 + n + off[1].as_u64().unwrap() as usize,
             };
-            if t.end > map.len() {
+            if t.start > t.end || t.end > map.len() {
                 bail!("{name} runs past the end of {}", p.display());
             }
             self.tensors.insert(name.clone(), t);

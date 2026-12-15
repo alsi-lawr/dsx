@@ -1381,6 +1381,7 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "expert_fast.cuh"
 #include "dequant_iq8.cuh"
 #include "t16.cuh"
+#include "exl3.cuh"
 #include "loop.cuh"
 
 // ---------------------------------------------------------------- cross-device expert handoff (mapped host memory)

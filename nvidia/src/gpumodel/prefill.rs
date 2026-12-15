@@ -25,18 +25,25 @@ pub(crate) fn dq_kernel(k: &std::collections::HashMap<&'static str, crate::gpu::
 pub(crate) fn t16_linear(g: &crate::gpu::Gpu, k: &std::collections::HashMap<&'static str, crate::gpu::Kernel>, ty: i32, w: u64, x16: u64, tx16: u64, w16: u64, y: u64, nt: usize, kin: usize, nout: usize, post: bool) -> Result<()> {
     let (gt, repacked) = if ty >= 2000 { (GType::from_id(ty as u32 - 2000)?, 1) } else { (GType::from_id(ty as u32)?, 0) };
     let k2 = crate::t16::k2(gt).unwrap();
-    let tb = crate::t16::trellis_bytes(k2, kin, nout) as u64;
+    let raw_exl3 = gt.is_exl3() && repacked == 0;
+    let scales = if raw_exl3 { w } else { w + crate::t16::trellis_bytes(k2, kin, nout) as u64 };
     if t16_warp_had() {
-        g.launch(k["t16_pre_warp"], (((kin / 128 * nt) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(x16), Arg::P(tx16), Arg::P(w + tb), Arg::I(kin as i32), Arg::I(nt as i32)])?;
+        g.launch(k["t16_pre_warp"], (((kin / 128 * nt) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(x16), Arg::P(tx16), Arg::P(scales), Arg::I(kin as i32), Arg::I(nt as i32)])?;
     } else {
-        g.launch(k["t16_pre"], ((kin / 128) as u32, nt as u32, 1), 128, 0, &[Arg::P(x16), Arg::P(tx16), Arg::P(w + tb), Arg::I(kin as i32)])?;
+        g.launch(k["t16_pre"], ((kin / 128) as u32, nt as u32, 1), 128, 0, &[Arg::P(x16), Arg::P(tx16), Arg::P(scales), Arg::I(kin as i32)])?;
     }
-    g.launch(k[if t16_specialized_dq() { "dequant_t16_f16_specialized" } else { "dequant_t16_f16" }], ((kin as u32).div_ceil(512), (nout / 16) as u32, 1), 512, 0, &[Arg::I(k2 as i32), Arg::P(w), Arg::P(w16), Arg::I(nout as i32), Arg::I(kin as i32), Arg::I(repacked)])?;
+    if gt.is_exl3() {
+        let tr = if raw_exl3 { w + 2 * (kin + nout) as u64 + 4 } else { w };
+        let tiles = kin / 16 * (nout / 16);
+        g.launch(k["dequant_exl3_f16"], ((tiles as u32).div_ceil(8), 1, 1), 256, 0, &[Arg::I(k2 as i32), Arg::P(tr), Arg::P(w16), Arg::I(nout as i32), Arg::I(kin as i32)])?;
+    } else {
+        g.launch(k[if t16_specialized_dq() { "dequant_t16_f16_specialized" } else { "dequant_t16_f16" }], ((kin as u32).div_ceil(512), (nout / 16) as u32, 1), 512, 0, &[Arg::I(k2 as i32), Arg::P(w), Arg::P(w16), Arg::I(nout as i32), Arg::I(kin as i32), Arg::I(repacked)])?;
+    }
     g.gemm_f16(tx16, w16, y, nt, kin, nout, nout)?;
     if post && t16_warp_had() {
-        g.launch(k["t16_post_warp"], (((nout / 128 * nt) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(y), Arg::P(w + tb + 2 * kin as u64), Arg::I(nout as i32), Arg::F(t16_gain(nout < kin, k2)), Arg::I(nt as i32)])?;
+        g.launch(k["t16_post_warp"], (((nout / 128 * nt) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(y), Arg::P(scales + 2 * kin as u64), Arg::I(nout as i32), Arg::F(t16_gain(nout < kin, k2)), Arg::I(nt as i32)])?;
     } else if post {
-        g.launch(k["t16_post"], ((nout / 128) as u32, nt as u32, 1), 128, 0, &[Arg::P(y), Arg::P(w + tb + 2 * kin as u64), Arg::I(nout as i32), Arg::F(t16_gain(nout < kin, k2))])?;
+        g.launch(k["t16_post"], ((nout / 128) as u32, nt as u32, 1), 128, 0, &[Arg::P(y), Arg::P(scales + 2 * kin as u64), Arg::I(nout as i32), Arg::F(t16_gain(nout < kin, k2))])?;
     }
     Ok(())
 }
@@ -55,6 +62,7 @@ fn t16_fused_post_gu() -> bool {
 }
 /// Preserve diagnostic builds using an archived kernel image when new experiments are disabled.
 pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&'static str, crate::gpu::Kernel>) -> Result<()> {
+    k.insert("dequant_exl3_f16", g.kernel("dequant_exl3_f16")?);
     if t16_warp_had() {
         for name in ["t16_pre_warp", "t16_post_warp"] { k.insert(name, g.kernel(name)?); }
     }
@@ -76,9 +84,9 @@ fn t16_gain(gate_up: bool, k2: usize) -> f32 {
     g.iter().find(|e| e.0 == gate_up && e.1 == k2).map_or(1.0, |e| e.2)
 }
 
-/// T16 ids: 1010-1012 stored layout (streamed from RAM or the file), 3010-3012 repacked (GPU store, 2000 + id)
+/// Trellis types: T16 and EXL3, native or repacked in the GPU store.
 pub(crate) fn is_t16(ty: i32) -> bool {
-    (1010..=1012).contains(&ty) || (3010..=3012).contains(&ty)
+    (1010..=1014).contains(&ty) || (3010..=3014).contains(&ty)
 }
 
 pub(crate) fn dq_grid(ty: i32, rows: usize, cols: usize) -> (u32, u32, u32) {
@@ -488,7 +496,7 @@ impl GpuModel<'_> {
                 self.stage_expert(g, li, e, q.estage[b].ptr, q.ev_free[b], q.ev_ready[b])?
             }
         };
-        let fused_post = is_t16(gt) && t16_fused_post_gu();
+        let fused_post = is_t16(gt) && !matches!(gt, 1013 | 1014) && t16_fused_post_gu();
         for (wp, yp) in [(gp, q.gg), (up, q.gu)] {
             if is_t16(gt) {
                 t16_linear(g, q.k, gt, wp, q.gx16, q.tx16, q.w16, yp, nt, d, inter, !fused_post)?;

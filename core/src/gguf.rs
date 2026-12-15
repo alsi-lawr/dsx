@@ -91,9 +91,16 @@ pub enum GType {
     T16K15 = 1010,
     T16K2 = 1011,
     T16K25 = 1012,
+    /// Native EXL3 safetensors. The numeric IDs are internal device dispatch tags.
+    Exl3K2 = 1013,
+    Exl3K25 = 1014,
 }
 
 impl GType {
+    pub fn is_exl3(self) -> bool {
+        matches!(self, Self::Exl3K2 | Self::Exl3K25)
+    }
+
     pub fn from_id(id: u32) -> Result<GType> {
         Ok(match id {
             0 => GType::F32,
@@ -117,6 +124,8 @@ impl GType {
             1010 => GType::T16K15,
             1011 => GType::T16K2,
             1012 => GType::T16K25,
+            1013 => GType::Exl3K2,
+            1014 => GType::Exl3K25,
             _ => bail!("unsupported ggml type {id}"),
         })
     }
@@ -144,8 +153,8 @@ impl GType {
             GType::Fp4 => (2, 1),
             // per weight, not counting suh / svh: a T16 matrix is not a sequence of rows (see Mat::bytes)
             GType::T16K15 => (16, 3),
-            GType::T16K2 => (4, 1),
-            GType::T16K25 => (16, 5),
+            GType::T16K2 | GType::Exl3K2 => (4, 1),
+            GType::T16K25 | GType::Exl3K25 => (16, 5),
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
